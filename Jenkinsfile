@@ -8,6 +8,7 @@ pipeline {
     string(name: 'HOST_PORT', defaultValue: '9090', description: 'Port on the host')
     string(name: 'APP_PORT', defaultValue: '8081', description: 'Port the app listens on inside the container')
     string(name: 'REPO_URL', defaultValue: '', description: 'App repo to build (empty = sample app)')
+    string(name: 'BRANCH', defaultValue: '', description: 'Branch to build (empty = default branch)')
     string(name: 'FIREWALL_RULES', defaultValue: 'tcp|8081|0.0.0.0/0', description: 'proto|port|cidr separated by ;')
   }
   environment {
@@ -33,8 +34,78 @@ pipeline {
     stage('Checkout') {
       steps {
         checkout scm   // the platform repo: Jenkinsfile, terraform/, vagrant/
-        dir('app') {   // the user's application goes into its own folder
-          git url: (params.REPO_URL?.trim() ?: 'https://github.com/Akash527-alt/sample-app.git'), branch: 'main'
+        script {
+          def repo = params.REPO_URL?.trim() ?: 'https://github.com/Akash527-alt/sample-app.git'
+          if (!(repo ==~ /^https:\/\/[A-Za-z0-9._:\/-]+$/)) {
+            error('REPO_URL must be an https URL')
+          }
+          def branch = params.BRANCH?.trim()
+          if (branch && !(branch ==~ /[A-Za-z0-9._\/][A-Za-z0-9._\/-]*/)) {
+            error('Invalid branch name')
+          }
+          def branchArg = branch ? "--branch ${branch}" : ''
+          echo "Cloning ${repo} (${branch ?: 'default branch'})"
+          sh "rm -rf app && git clone --depth 1 ${branchArg} ${repo} app"
+        }
+      }
+    }
+    stage('Prepare Dockerfile') {
+      steps {
+        script {
+          def springTemplate = '''FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /app
+COPY . .
+RUN mvn -q -DskipTests package
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY --from=build /app/target/*.jar app.jar
+ENV SERVER_PORT=__PORT__
+EXPOSE __PORT__
+ENTRYPOINT ["java","-jar","app.jar"]
+'''
+          def nodeTemplate = '''FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+__BUILD__
+ENV PORT=__PORT__
+EXPOSE __PORT__
+CMD ["npm","start"]
+'''
+          def spaTemplate = '''FROM node:22-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+RUN npm run build && mkdir -p /out && (cp -r dist/. /out/ 2>/dev/null || cp -r build/. /out/)
+FROM node:22-alpine
+RUN npm install -g serve
+COPY --from=build /out /site
+ENV PORT=__PORT__
+EXPOSE __PORT__
+CMD ["sh","-c","serve -s /site -l $PORT"]
+'''
+          if (fileExists('app/Dockerfile')) {
+            echo 'Using the Dockerfile from the repository'
+          } else if (fileExists('app/pom.xml')) {
+            echo 'No Dockerfile found: detected a Spring Boot (Maven) project, generating one'
+            writeFile file: 'app/Dockerfile', text: springTemplate.replace('__PORT__', params.APP_PORT)
+          } else if (fileExists('app/package.json')) {
+            def pkg = readFile('app/package.json')
+            if (pkg.contains('"react-scripts"') || pkg.contains('"vite"')) {
+              echo 'No Dockerfile found: detected a React/Vite app, building it and serving the static files'
+              writeFile file: 'app/Dockerfile', text: spaTemplate.replace('__PORT__', params.APP_PORT)
+            } else if (pkg.contains('"start"')) {
+              echo 'No Dockerfile found: detected a Node.js server app, generating one'
+              def build = pkg.contains('"next"') ? 'RUN npm run build' : ''
+              writeFile file: 'app/Dockerfile', text: nodeTemplate.replace('__BUILD__', build).replace('__PORT__', params.APP_PORT)
+            } else {
+              error('package.json has no "start" script, so the platform cannot tell how to run it. Add a Dockerfile to the repository.')
+            }
+          } else {
+            error('No Dockerfile found, and this is not a Maven or Node.js project. Add a Dockerfile to the repository.')
+          }
         }
       }
     }
@@ -55,6 +126,20 @@ pipeline {
             docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}
           """
         }
+      }
+    }
+    stage('Health check') {
+      when { expression { params.DEPLOY_TYPE == 'private' } }
+      steps {
+        sh """
+          sleep 15
+          if [ -z "\$(docker ps -q --filter name=^${env.APP}\$ --filter status=running)" ]; then
+            echo '--- the container is not running, last log lines: ---'
+            docker logs --tail 40 ${env.APP}
+            exit 1
+          fi
+          echo 'Container is running'
+        """
       }
     }
     stage('Firewall') {
@@ -94,7 +179,6 @@ pipeline {
           }
           echo "Public deployment: terraform/${mod}"
 
-          // turn the UI's firewall rules into Terraform input (values are validated first)
           def rules = []
           for (r in params.FIREWALL_RULES.split(';')) {
             def p = r.trim().split('\\|')
