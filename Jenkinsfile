@@ -6,6 +6,7 @@ pipeline {
     choice(name: 'COMPUTE', choices: ['ec2', 'lambda'], description: 'AWS compute type')
     choice(name: 'HYPERVISOR', choices: ['docker', 'wsl2', 'virtualbox', 'hyperv', 'kvm', 'vmware'], description: 'Private hypervisor')
     string(name: 'HOST_PORT', defaultValue: '9090', description: 'Port on the host')
+    string(name: 'APP_PORT', defaultValue: '8081', description: 'Port the app listens on inside the container')
     string(name: 'REPO_URL', defaultValue: '', description: 'App repo to build (empty = sample app)')
     string(name: 'FIREWALL_RULES', defaultValue: 'tcp|8081|0.0.0.0/0', description: 'proto|port|cidr separated by ;')
   }
@@ -18,6 +19,9 @@ pipeline {
         script {
           if (!(params.HOST_PORT ==~ /\d{4,5}/)) {
             error('HOST_PORT must be a number')
+          }
+          if (!(params.APP_PORT ==~ /\d{2,5}/)) {
+            error('APP_PORT must be a number')
           }
           def reserved = ['8080', '8082', '5173', '50000']
           if (reserved.contains(params.HOST_PORT)) {
@@ -48,7 +52,7 @@ pipeline {
           sh """
             docker rm -f ${env.APP} || true
             docker ps -q --filter publish=${params.HOST_PORT} | xargs -r docker rm -f
-            docker run -d --name ${env.APP} -p ${params.HOST_PORT}:8081 ${env.APP}:${BUILD_NUMBER}
+            docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}
           """
         }
       }
