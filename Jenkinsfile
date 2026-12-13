@@ -9,10 +9,13 @@ pipeline {
     string(name: 'APP_PORT', defaultValue: '8081', description: 'Port the app listens on inside the container')
     string(name: 'REPO_URL', defaultValue: '', description: 'App repo to build (empty = sample app)')
     string(name: 'BRANCH', defaultValue: '', description: 'Branch to build (empty = default branch)')
+    choice(name: 'TF_ACTION', choices: ['apply', 'destroy'], description: 'Terraform action for public AWS deployments')
     string(name: 'FIREWALL_RULES', defaultValue: 'tcp|8081|0.0.0.0/0', description: 'proto|port|cidr separated by ;')
   }
   environment {
     APP = "app-${params.HOST_PORT}"
+    LOCALSTACK_URL = 'http://host.docker.internal:4566'   // LocalStack on the host, seen from the Jenkins container
+    LOCALSTACK_AMI = 'ami-df5de72bdb3b'                   // Ubuntu 22.04 image id known to LocalStack
   }
   stages {
     stage('Validate') {
@@ -190,7 +193,20 @@ CMD ["sh","-c","serve -s /site -l $PORT"]
 
           sh "terraform -chdir=terraform/${mod} init -backend=false -input=false"
           sh "terraform -chdir=terraform/${mod} validate"
-          echo 'Terraform code is valid. Run plan/apply with cloud credentials to create the resources.'
+
+          if (params.CLOUD == 'aws') {
+            // AWS target: create the resources in LocalStack (an AWS emulator) instead of a real account
+            def args = "-input=false -auto-approve -var use_localstack=true -var localstack_endpoint=${env.LOCALSTACK_URL}"
+            if (mod == 'aws-ec2') {
+              args += " -var ami_id=${env.LOCALSTACK_AMI}"
+            }
+            sh "terraform -chdir=terraform/${mod} ${params.TF_ACTION} ${args}"
+            if (params.TF_ACTION == 'apply') {
+              sh "terraform -chdir=terraform/${mod} output"
+            }
+          } else {
+            echo 'Terraform code is valid. A live apply needs real cloud credentials for this provider.'
+          }
         }
       }
     }

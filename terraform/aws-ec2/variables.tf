@@ -43,3 +43,9 @@ variable "firewall_rules" {
   }))
   default = [{ protocol = "tcp", port = 8081, source_cidr = "0.0.0.0/0" }]
 }
+
+variable "localstack_endpoint" {
+  type        = string
+  default     = "http://localhost:4566"
+  description = "LocalStack address. From inside the Jenkins container use http://host.docker.internal:4566"
+}

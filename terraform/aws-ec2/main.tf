@@ -21,7 +21,7 @@ provider "aws" {
   dynamic "endpoints" {
     for_each = var.use_localstack ? [1] : []
     content {
-      ec2 = "http://localhost:4566"
+      ec2 = var.localstack_endpoint
     }
   }
 }
