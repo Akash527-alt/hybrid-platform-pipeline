@@ -16,6 +16,8 @@ pipeline {
     APP = "app-${params.HOST_PORT}"
     LOCALSTACK_URL = 'http://host.docker.internal:4566'   // LocalStack on the host, seen from the Jenkins container
     LOCALSTACK_AMI = 'ami-df5de72bdb3b'                   // Ubuntu 22.04 image id known to LocalStack
+    VM_HOST = '192.168.56.10'                             // Vagrant VirtualBox VM private IP
+    VM_USER = 'vagrant'
   }
   stages {
     stage('Validate') {
@@ -120,29 +122,66 @@ CMD ["sh","-c","serve -s /site -l $PORT"]
       steps {
         script {
           echo "Private deployment, hypervisor option: ${params.HYPERVISOR}"
-          if (params.HYPERVISOR != 'docker') {
-            echo "Would run 'vagrant up --provider=${params.HYPERVISOR}' using vagrant/Vagrantfile; falling back to Docker for this demo"
+          if (params.HYPERVISOR == 'virtualbox') {
+            withCredentials([file(credentialsId: 'private-vm-ssh-key', variable: 'VM_KEY')]) {
+              sh """
+                cp "\$VM_KEY" /tmp/vm_key_${BUILD_NUMBER}
+                chmod 600 /tmp/vm_key_${BUILD_NUMBER}
+                trap 'rm -f /tmp/vm_key_${BUILD_NUMBER}' EXIT
+                docker save ${env.APP}:${BUILD_NUMBER} | gzip | ssh -i /tmp/vm_key_${BUILD_NUMBER} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${env.VM_USER}@${env.VM_HOST} 'gunzip | docker load'
+                ssh -i /tmp/vm_key_${BUILD_NUMBER} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${env.VM_USER}@${env.VM_HOST} '
+                  docker rm -f ${env.APP} || true
+                  docker ps -q --filter publish=${params.HOST_PORT} | xargs -r docker rm -f
+                  docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}
+                '
+              """
+            }
+          } else {
+            if (params.HYPERVISOR != 'docker') {
+              echo "Would run 'vagrant up --provider=${params.HYPERVISOR}' using vagrant/Vagrantfile; falling back to Docker for this demo"
+            }
+            sh """
+              docker rm -f ${env.APP} || true
+              docker ps -q --filter publish=${params.HOST_PORT} | xargs -r docker rm -f
+              docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}
+            """
           }
-          sh """
-            docker rm -f ${env.APP} || true
-            docker ps -q --filter publish=${params.HOST_PORT} | xargs -r docker rm -f
-            docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}
-          """
         }
       }
     }
     stage('Health check') {
       when { expression { params.DEPLOY_TYPE == 'private' } }
       steps {
-        sh """
-          sleep 15
-          if [ -z "\$(docker ps -q --filter name=^${env.APP}\$ --filter status=running)" ]; then
-            echo '--- the container is not running, last log lines: ---'
-            docker logs --tail 40 ${env.APP}
-            exit 1
-          fi
-          echo 'Container is running'
-        """
+        script {
+          if (params.HYPERVISOR == 'virtualbox') {
+            withCredentials([file(credentialsId: 'private-vm-ssh-key', variable: 'VM_KEY')]) {
+              sh """
+                sleep 15
+                cp "\$VM_KEY" /tmp/vm_key_${BUILD_NUMBER}
+                chmod 600 /tmp/vm_key_${BUILD_NUMBER}
+                trap 'rm -f /tmp/vm_key_${BUILD_NUMBER}' EXIT
+                ssh -i /tmp/vm_key_${BUILD_NUMBER} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${env.VM_USER}@${env.VM_HOST} '
+                  if [ -z "\$(docker ps -q --filter name=^${env.APP}\$ --filter status=running)" ]; then
+                    echo "--- the container is not running on VM, last log lines: ---"
+                    docker logs --tail 40 ${env.APP}
+                    exit 1
+                  fi
+                  echo "Container is running on VirtualBox VM (${env.VM_HOST}:${params.HOST_PORT})"
+                '
+              """
+            }
+          } else {
+            sh """
+              sleep 15
+              if [ -z "\$(docker ps -q --filter name=^${env.APP}\$ --filter status=running)" ]; then
+                echo '--- the container is not running, last log lines: ---'
+                docker logs --tail 40 ${env.APP}
+                exit 1
+              fi
+              echo 'Container is running'
+            """
+          }
+        }
       }
     }
     stage('Firewall') {
@@ -164,9 +203,22 @@ CMD ["sh","-c","serve -s /site -l $PORT"]
             lines << 'iptables -P INPUT DROP'
             writeFile file: 'firewall.sh', text: lines.join('\n') + '\n'
             archiveArtifacts artifacts: 'firewall.sh'
-            sh """
-              docker run --rm --net container:${env.APP} --cap-add NET_ADMIN -e RULES="\$(cat firewall.sh)" alpine sh -c 'apk add --no-cache iptables >/dev/null 2>&1; echo "\$RULES" | sh -e'
-            """
+
+            if (params.HYPERVISOR == 'virtualbox') {
+              withCredentials([file(credentialsId: 'private-vm-ssh-key', variable: 'VM_KEY')]) {
+                sh """
+                  cp "\$VM_KEY" /tmp/vm_key_${BUILD_NUMBER}
+                  chmod 600 /tmp/vm_key_${BUILD_NUMBER}
+                  trap 'rm -f /tmp/vm_key_${BUILD_NUMBER}' EXIT
+                  ssh -i /tmp/vm_key_${BUILD_NUMBER} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${env.VM_USER}@${env.VM_HOST} \
+                    "docker run --rm -i --net container:${env.APP} --cap-add NET_ADMIN alpine sh -c 'apk add --no-cache iptables >/dev/null 2>&1 </dev/null; sh -e'" < firewall.sh
+                """
+              }
+            } else {
+              sh """
+                docker run --rm --net container:${env.APP} --cap-add NET_ADMIN -e RULES="\$(cat firewall.sh)" alpine sh -c 'apk add --no-cache iptables >/dev/null 2>&1; echo "\$RULES" | sh -e'
+              """
+            }
           }
         }
       }
