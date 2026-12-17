@@ -18,6 +18,9 @@ pipeline {
     LOCALSTACK_AMI = 'ami-df5de72bdb3b'                   // Ubuntu 22.04 image id known to LocalStack
     VM_HOST = '192.168.56.10'                             // Vagrant VirtualBox VM private IP
     VM_USER = 'vagrant'
+    AZURE_HOST = '20.2.250.42'
+    AZURE_USER = 'azureuser'
+    AZURE_KEY  = '/var/jenkins_home/.ssh/azure_key'
   }
   stages {
     stage('Validate') {
@@ -259,6 +262,25 @@ CMD ["sh","-c","serve -s /site -l $PORT"]
           } else {
             echo 'Terraform code is valid. A live apply needs real cloud credentials for this provider.'
           }
+        }
+      }
+    }
+    stage('Deploy to Azure VM') {
+      when { expression { params.DEPLOY_TYPE == 'public' && params.CLOUD == 'azure' } }
+      steps {
+        script {
+          def ssh = "ssh -i ${env.AZURE_KEY} -o StrictHostKeyChecking=no -o BatchMode=yes ${env.AZURE_USER}@${env.AZURE_HOST}"
+          sh """
+            docker save ${env.APP}:${BUILD_NUMBER} | ${ssh} docker load
+            ${ssh} 'docker rm -f ${env.APP} || true'
+            ${ssh} 'docker run -d --name ${env.APP} -p ${params.HOST_PORT}:${params.APP_PORT} ${env.APP}:${BUILD_NUMBER}'
+            sleep 15
+            if ! ${ssh} 'docker ps --filter name=${env.APP} --filter status=running -q' | grep -q .; then
+              ${ssh} 'docker logs --tail 40 ${env.APP}'
+              exit 1
+            fi
+          """
+          echo "Deployed. Open http://${env.AZURE_HOST}:${params.HOST_PORT}"
         }
       }
     }
